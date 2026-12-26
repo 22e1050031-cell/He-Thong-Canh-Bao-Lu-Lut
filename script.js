@@ -2380,6 +2380,7 @@ const MEASUREMENT_RETRY_BASE_MS = 5000;
 const MEASUREMENT_RETRY_MAX_MS = 60000;
 const MEASUREMENT_LOAD_TIMEOUT_MS = 12000;
 const REALTIME_FALLBACK_LIMIT = 50;
+const APPROX_MERGE_WINDOW_MS = 10000;
 const RESYNC_COOLDOWN_MS = 5000;
 const measurementUnsubs = {};
 const historyRetryTimers = {};
@@ -2436,13 +2437,25 @@ function trackMeasurementKey(s, key) {
     }
 }
 
-function addMeasurementPoint(stationId, t, distance, shouldRender = true) {
+function isNearSameReading(p, tMs, distance) {
+    return Math.abs(p.t.getTime() - tMs) <= APPROX_MERGE_WINDOW_MS && Math.abs(p.distance - distance) < 1e-6;
+}
+
+function addMeasurementPoint(stationId, t, distance, shouldRender = true, isApprox = false) {
     if (!t || !isPlausibleMeasurementTime(t) || !Number.isFinite(distance) || distance < 0) return false;
     const s = state.stations[stationId];
     const tMs = t.getTime();
-    if (s.history.some((p) => p.t.getTime() === tMs)) return false;
 
-    const newPoint = { t, distance, rise: computeRise(distance, s.initialLevel) };
+    if (isApprox) {
+        if (s.history.some((p) => p.t.getTime() === tMs || isNearSameReading(p, tMs, distance))) {
+            return false;
+        }
+    } else {
+        s.history = s.history.filter((p) => !(p.approx && isNearSameReading(p, tMs, distance)));
+        if (s.history.some((p) => p.t.getTime() === tMs)) return false;
+    }
+
+    const newPoint = { t, distance, rise: computeRise(distance, s.initialLevel), approx: isApprox };
     s.history.push(newPoint);
     s.history.sort((a, b) => a.t.getTime() - b.t.getTime());
     trimStationHistory(s);
@@ -2574,7 +2587,7 @@ function applyFloodData(stationId, data) {
                     `(LastUpdate="${s.lastUpdateRaw}") - khả năng cao đồng hồ ESP32 (RTC/NTP) chưa đồng bộ đúng.`
             );
         } else if (measuredAt) {
-            addMeasurementPoint(stationId, measuredAt, distance, false);
+            addMeasurementPoint(stationId, measuredAt, distance, false, !deviceTime);
         }
     }
 
@@ -2617,10 +2630,15 @@ function ingestMeasurementSnapshot(stationId, measurementRef, data) {
         .slice(-CLIENT_HISTORY_LIMIT)
         .map((r) => ({ t: r.t, distance: r.distance, rise: computeRise(r.distance, s.initialLevel) }));
 
-    // Gộp các điểm chưa có trong s.history để tránh trùng với dữ liệu realtime vừa nhận
-    const existingTimes = new Set(s.history.map((p) => p.t.getTime()));
+    // Bỏ các điểm tạm (approx từ FloodSystem) nếu đã có điểm Measurement chính thức tương ứng
+    const baseHistory = s.history.filter(
+        (p) => !(p.approx && points.some((official) => isNearSameReading(official, p.t.getTime(), p.distance)))
+    );
+
+    // Gộp các điểm chưa có trong baseHistory để tránh trùng với dữ liệu realtime vừa nhận
+    const existingTimes = new Set(baseHistory.map((p) => p.t.getTime()));
     const newPoints = points.filter((p) => !existingTimes.has(p.t.getTime()));
-    s.history = newPoints.concat(s.history);
+    s.history = newPoints.concat(baseHistory);
     s.history.sort((a, b) => a.t.getTime() - b.t.getTime());
     trimStationHistory(s);
     if (state.currentViewId === stationId) {
