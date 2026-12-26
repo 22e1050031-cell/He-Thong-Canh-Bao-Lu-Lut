@@ -324,6 +324,10 @@ function createStationState(stationId) {
         hasReceivedData: false, // true khi trạm từng nhận dữ liệu FloodSystem từ Firebase
         measureIntervalSec: DEFAULT_MEASURE_INTERVAL_SEC,
         predictionResetAt: null, // mốc thời gian (ms) khi bấm "Làm lại dự đoán"
+        initialHistoryLoaded: false, // true khi get() lịch sử Measurement ban đầu thành công
+        historyLoadInFlight: false,
+        lastMeasurementKey: null, // khóa bản ghi Measurement mới nhất đã biết (dùng startAfter/bù khi reconnect)
+        measurementListenerActive: false,
     };
 }
 
@@ -474,7 +478,7 @@ function measurementTimeFromRecord(timestampRaw, serverTs, ageSec) {
 // Loại bỏ mốc thời gian lỗi nằm ở tương lai xa (tránh kéo giãn trục X biểu đồ)
 const FUTURE_TOLERANCE_MS = 2 * 60 * 1000;
 function isPlausibleMeasurementTime(date) {
-    return date instanceof Date && !isNaN(date.getTime()) && date.getTime() <= Date.now() + FUTURE_TOLERANCE_MS;
+    return date instanceof Date && !isNaN(date.getTime()) && date.getTime() <= serverNow() + FUTURE_TOLERANCE_MS;
 }
 
 // Ước lượng tốc độ thay đổi mực nước (m/phút) bằng hồi quy Theil-Sen
@@ -1246,7 +1250,7 @@ function resetChartZoom(chart) {
 // Lấy các điểm đang hiển thị trên biểu đồ của trạm (lọc theo khoảng thời gian và mốc ẩn lịch sử)
 function getVisibleChartPoints(stationId) {
     const rangeMs = RANGE_MS[state.activeRange] ?? RANGE_MS["6h"];
-    const now = Date.now();
+    const now = serverNow();
     return getChartHistory(stationId, "stations").filter((p) => {
         const age = now - p.t.getTime();
         return age >= -FUTURE_TOLERANCE_MS && age <= rangeMs;
@@ -1272,7 +1276,7 @@ function renderChartForStation(stationId) {
 
 function renderHomeChart() {
     const rangeMs = RANGE_MS[state.activeRange] ?? RANGE_MS["6h"];
-    const now = Date.now();
+    const now = serverNow();
 
     let hasAnyPoint = false;
     STATION_IDS.forEach((stationId, idx) => {
@@ -2372,286 +2376,194 @@ setInterval(() => {
 // ------------------------------------------------------------
 // LẮNG NGHE FIREBASE (theo từng trạm)
 // ------------------------------------------------------------
-onValue(connectedRef, (snapshot) => {
-    state.firebaseConnected = snapshot.val() === true;
-    renderHeaderStatus();
-});
+const MEASUREMENT_RETRY_BASE_MS = 5000;
+const MEASUREMENT_RETRY_MAX_MS = 60000;
+const RESYNC_COOLDOWN_MS = 5000;
+const measurementUnsubs = {};
+const historyRetryTimers = {};
+const historyRetryDelays = {};
+const measurementRetryTimers = {};
+let lastResyncAt = 0;
 
-onValue(serverTimeOffsetRef, (snapshot) => {
-    const offset = Number(snapshot.val());
-    serverTimeOffsetMs = Number.isFinite(offset) ? offset : 0;
-    serverTimeOffsetLoaded = true;
-    STATION_IDS.forEach(startupPrune); // việc dọn dẹp lúc mở trang đang chờ giờ máy chủ
-    renderHeaderStatus();
-});
-
-onValue(distancesRef, (snapshot) => {
-    const data = snapshot.val();
-    if (!data) {
-        // Xác nhận bằng get() trước khi ghi mặc định để tránh ghi đè nhầm khi vừa tải trang
-        if (!state.distancesInitialized) {
-            get(distancesRef).then((freshSnapshot) => {
-                if (state.distancesInitialized) return;
-                const freshData = freshSnapshot.val();
-                if (freshData) {
-                    state.distancesInitialized = true;
-                    const d12 = Number(freshData["1-2"]);
-                    const d23 = Number(freshData["2-3"]);
-                    state.distances = {
-                        "1-2": Number.isFinite(d12) ? d12 : DEFAULT_DISTANCES["1-2"],
-                        "2-3": Number.isFinite(d23) ? d23 : DEFAULT_DISTANCES["2-3"],
-                    };
-                    syncDistanceInputs();
-                    renderHomeIfActive();
-                    return;
-                }
-                state.distancesInitialized = true;
-                if (isAdminUser()) {
-                    set(distancesRef, { ...DEFAULT_DISTANCES }).catch((error) =>
-                        console.error("Lỗi khi khởi tạo khoảng cách mặc định giữa các trạm:", error)
-                    );
-                }
-            });
-        }
-        return;
+function trackMeasurementKey(s, key) {
+    if (typeof key === "string" && key && (!s.lastMeasurementKey || key > s.lastMeasurementKey)) {
+        s.lastMeasurementKey = key;
     }
-    state.distancesInitialized = true;
-    const d12 = Number(data["1-2"]);
-    const d23 = Number(data["2-3"]);
-    state.distances = {
-        "1-2": Number.isFinite(d12) ? d12 : DEFAULT_DISTANCES["1-2"],
-        "2-3": Number.isFinite(d23) ? d23 : DEFAULT_DISTANCES["2-3"],
-    };
-    syncDistanceInputs();
-    renderHomeIfActive();
-});
+}
 
-// Đồng bộ nhật ký tốc độ truyền lũ từ Firebase
-onValue(flowLogRef, (snapshot) => {
-    const data = snapshot.val() || {};
-    Object.keys(FLOW_PAIRS).forEach((pairKey) => {
-        state.flowLog[pairKey] = parseFlowLog(data[pairKey]);
-    });
-    state.flowLogLoaded = true;
-    updateFlowSpeedLog();
-    if (state.currentViewId === "home") renderFlowSpeedPanel();
-});
+function addMeasurementPoint(stationId, t, distance, shouldRender = true) {
+    if (!t || !isPlausibleMeasurementTime(t) || !Number.isFinite(distance) || distance < 0) return false;
+    const s = state.stations[stationId];
+    const tMs = t.getTime();
+    if (s.history.some((p) => p.t.getTime() === tMs)) return false;
+
+    const newPoint = { t, distance, rise: computeRise(distance, s.initialLevel) };
+    s.history.push(newPoint);
+    s.history.sort((a, b) => a.t.getTime() - b.t.getTime());
+    trimStationHistory(s);
+
+    if (shouldRender) {
+        if (state.currentViewId === stationId) {
+            renderChartForStation(stationId);
+            renderPredictionForStation(stationId);
+        }
+        renderHomeIfActive();
+    }
+    return true;
+}
+
+function scheduleMeasurementListenerRetry(stationId, measurementRef) {
+    if (measurementRetryTimers[stationId]) return;
+    measurementRetryTimers[stationId] = setTimeout(() => {
+        delete measurementRetryTimers[stationId];
+        const s = state.stations[stationId];
+        listenNewMeasurements(stationId, measurementRef, s.lastMeasurementKey);
+    }, MEASUREMENT_RETRY_BASE_MS);
+}
+
+function scheduleHistoryRetry(stationId, measurementRef) {
+    const s = state.stations[stationId];
+    if (s.initialHistoryLoaded || historyRetryTimers[stationId]) return;
+    const delay = historyRetryDelays[stationId] || MEASUREMENT_RETRY_BASE_MS;
+    historyRetryDelays[stationId] = Math.min(delay * 2, MEASUREMENT_RETRY_MAX_MS);
+    historyRetryTimers[stationId] = setTimeout(() => {
+        delete historyRetryTimers[stationId];
+        loadInitialMeasurements(stationId, measurementRef);
+    }, delay);
+}
+
+function clearHistoryRetry(stationId) {
+    if (historyRetryTimers[stationId]) {
+        clearTimeout(historyRetryTimers[stationId]);
+        delete historyRetryTimers[stationId];
+    }
+    delete historyRetryDelays[stationId];
+}
 
 // Lắng nghe các bản ghi Measurement mới được thêm sau khi tải trang (bao gồm dữ liệu gửi bù)
 function listenNewMeasurements(stationId, measurementRef, lastKey) {
+    if (measurementUnsubs[stationId]) {
+        measurementUnsubs[stationId]();
+        delete measurementUnsubs[stationId];
+    }
+    const s = state.stations[stationId];
+    s.measurementListenerActive = true;
     const q = lastKey
         ? query(measurementRef, orderByKey(), startAfter(lastKey))
-        : query(measurementRef, orderByKey());
-    onChildAdded(q, (child) => {
-        const rec = child.val() || {};
-        const t = measurementTimeFromRecord(rec.Timestamp, rec.ServerTs, rec.AgeSec);
-        const distance = Number(rec.WaterLevel);
-        const valid = !!t && isPlausibleMeasurementTime(t) && Number.isFinite(distance) && distance >= 0;
-        if (!valid) return;
-
-        const s = state.stations[stationId];
-        if (s.history.some((p) => p.t.getTime() === t.getTime())) return; // tránh trùng điểm đã nhận qua FloodSystem
-
-        const newPoint = { t, distance, rise: computeRise(distance, s.initialLevel) };
-        s.history.push(newPoint);
-        s.history.sort((a, b) => a.t.getTime() - b.t.getTime());
-        trimStationHistory(s);
-
-        if (state.currentViewId === stationId) {
-            renderChartForStation(stationId);
-            renderPredictionForStation(stationId);
+        : query(measurementRef, orderByKey(), limitToLast(10));
+    measurementUnsubs[stationId] = onChildAdded(
+        q,
+        (child) => {
+            trackMeasurementKey(s, child.key);
+            const rec = child.val() || {};
+            const t = measurementTimeFromRecord(rec.Timestamp, rec.ServerTs, rec.AgeSec);
+            const distance = Number(rec.WaterLevel);
+            if (!t || !Number.isFinite(distance) || distance < 0) return;
+            if (!isPlausibleMeasurementTime(t)) {
+                console.warn(
+                    `[${stationId}] Bỏ qua bản ghi Measurement có mốc thời gian ở tương lai ` +
+                        `(Timestamp="${rec.Timestamp ?? ""}", ServerTs="${rec.ServerTs ?? ""}").`
+                );
+                return;
+            }
+            addMeasurementPoint(stationId, t, distance, true);
+        },
+        (error) => {
+            console.error(`[${stationId}] Lỗi listener Measurement:`, error);
+            s.measurementListenerActive = false;
+            delete measurementUnsubs[stationId];
+            scheduleMeasurementListenerRetry(stationId, measurementRef);
         }
-        renderHomeIfActive();
-    });
+    );
 }
 
-STATION_IDS.forEach((stationId) => {
-    const { flood, measurement, configuration, webSettings } = stationRefs(stationId);
+function applyFloodData(stationId, data) {
+    const s = state.stations[stationId];
 
-    // Đồng bộ cấu hình trạm từ Firebase về giao diện
-    onValue(configuration, (snapshot) => {
-        const s = state.stations[stationId];
-        const data = snapshot.val() || {};
-        let sec = Number(data.MeasureIntervalSec);
-        if (Number.isFinite(sec) && sec >= MIN_MEASURE_INTERVAL_SEC && sec <= MAX_MEASURE_INTERVAL_SEC) {
-            sec = Math.round(sec);
-        } else {
-            // Hỗ trợ đọc lại khóa cũ MeasureIntervalMin nếu chưa có MeasureIntervalSec
-            const legacyMin = Number(data.MeasureIntervalMin);
-            sec =
-                data.MeasureIntervalSec === undefined && Number.isInteger(legacyMin) && legacyMin >= 1 &&
-                legacyMin * 60 <= MAX_MEASURE_INTERVAL_SEC
-                    ? legacyMin * 60
-                    : DEFAULT_MEASURE_INTERVAL_SEC;
-        }
-        // Nới ngưỡng kiểm tra mất kết nối tạm thời khi người dùng vừa đổi chu kỳ đo
-        if (s.configLoaded && sec !== s.measureIntervalSec) {
-            s.prevMeasureIntervalSec = s.measureIntervalSec;
-            const longest = Math.max(s.measureIntervalSec, Number.isFinite(s.deviceIntervalSec) ? s.deviceIntervalSec : 0);
-            s.intervalGraceUntil = Date.now() + longest * 1000 + 60 * 1000;
-        }
-        s.configLoaded = true;
-        s.measureIntervalSec = sec;
-        s.remoteConfig = {
-            intervalSec: Number(data.MeasureIntervalSec),
-            d1: Number(data.ThresholdDist1),
-            d2: Number(data.ThresholdDist2),
-            d3: Number(data.ThresholdDist3),
-        };
-        renderMeasureIntervalControls(stationId);
-        if (state.currentViewId === stationId) renderChartForStation(stationId);
-        renderHomeIfActive();
-        ensureConfiguration(stationId);
-    });
-
-    onValue(flood, (snapshot) => {
-        const data = snapshot.val();
-        const s = state.stations[stationId];
-
-        if (!data) {
-            s.distance = null;
-            s.outOfRange = false;
-            s.lastUpdateRaw = null;
-            if (state.currentViewId === stationId) renderStation(stationId);
-            renderHeaderStatus();
-            renderHomeIfActive();
-            return;
-        }
-
-        const justConnected = !s.hasReceivedData;
-        s.hasReceivedData = true;
-
-        // Chỉ cập nhật mốc nhận mới khi thiết bị thực sự gửi gói tin mới (Seq/LastUpdate/UpdatedAt đổi)
-        const updatedAt = Number(data.UpdatedAt);
-        s.deviceUpdatedAt = Number.isFinite(updatedAt) ? updatedAt : null;
-        const stamp = `${data.Seq ?? ""}|${data.LastUpdate ?? ""}|${data.UpdatedAt ?? ""}`;
-        const isNewDevicePublish = stamp !== s.deviceStamp;
-        s.deviceStamp = stamp;
-        if (isNewDevicePublish) {
-            const reported = Number(data.IntervalSec);
-            if (Number.isFinite(reported) && reported > 0) {
-                s.prevDeviceIntervalSec = s.deviceIntervalSec;
-                s.deviceIntervalSec = reported;
-            }
-        }
-        if (isNewDevicePublish && !justConnected) {
-            s.lastReceivedAt = Date.now();
-        }
-
-        const distance = Number(data.WaterLevel);
-        const outOfRange = isOutOfRange(distance);
-        const changed = justConnected || s.distance === null || distance !== s.distance || outOfRange !== s.outOfRange;
-
-        s.distance = distance;
-        s.outOfRange = outOfRange;
-        // Nếu ESP32 chưa có giờ thực (LastUpdate = "N/A"), suy ra từ UpdatedAt - AgeSec để hiển thị
-        const deviceTime = parseVNDateTimeToDate(data.LastUpdate);
-        const derivedTime = deviceTime ? null : measurementTimeFromRecord(null, data.UpdatedAt, data.AgeSec);
-        s.lastUpdateRaw = deviceTime
-            ? data.LastUpdate
-            : derivedTime
-                ? formatCsvTimestamp(derivedTime)
-                : data.LastUpdate || null;
-
-        if (!outOfRange) {
-            const measuredAt = deviceTime;
-            if (measuredAt && !isPlausibleMeasurementTime(measuredAt)) {
-                console.warn(
-                    `[${stationId}] Bỏ qua điểm đo có mốc thời gian ở tương lai so với đồng hồ hiện tại ` +
-                        `(LastUpdate="${s.lastUpdateRaw}") - khả năng cao đồng hồ ESP32 (RTC/NTP) chưa đồng bộ đúng.`
-                );
-            } else if (measuredAt) {
-                const measuredAtMs = measuredAt.getTime();
-                const alreadyRecorded = s.history.some((p) => p.t.getTime() === measuredAtMs);
-                if (!alreadyRecorded) {
-                    const newPoint = { t: measuredAt, distance, rise: computeRise(distance, s.initialLevel) };
-                    s.history.push(newPoint);
-                    s.history.sort((a, b) => a.t.getTime() - b.t.getTime());
-                    trimStationHistory(s);
-                }
-            }
-        }
-
-        void changed;
-
-        if (state.currentViewId === stationId) {
-            renderStation(stationId);
-            renderChartForStation(stationId);
-            renderPredictionForStation(stationId);
-        }
+    if (!data) {
+        s.distance = null;
+        s.outOfRange = false;
+        s.lastUpdateRaw = null;
+        if (state.currentViewId === stationId) renderStation(stationId);
         renderHeaderStatus();
         renderHomeIfActive();
-        if (justConnected) ensureConfiguration(stationId);
-    });
+        return;
+    }
 
-    onValue(webSettings, (snapshot) => {
-        const data = snapshot.val();
-        const s = state.stations[stationId];
+    const justConnected = !s.hasReceivedData;
+    s.hasReceivedData = true;
 
-        if (!data) {
-            // Xác nhận bằng get() trước khi ghi mặc định để tránh ghi đè nhầm khi vừa tải trang
-            if (!s.webSettingsInitialized) {
-                get(webSettings).then((freshSnapshot) => {
-                    if (s.webSettingsInitialized) return;
-                    const freshData = freshSnapshot.val();
-                    if (freshData) {
-                        s.webSettingsInitialized = true;
-                        const initialLevel = Number(freshData.InitialLevel);
-                        s.initialLevel = Number.isFinite(initialLevel) ? initialLevel : DEFAULT_INITIAL_LEVEL;
-                        const lv = freshData.AlertLevels || {};
-                        s.alertLevels = {
-                            level1: Number.isFinite(Number(lv.level1)) ? Number(lv.level1) : DEFAULT_ALERT_LEVELS.level1,
-                            level2: Number.isFinite(Number(lv.level2)) ? Number(lv.level2) : DEFAULT_ALERT_LEVELS.level2,
-                            level3: Number.isFinite(Number(lv.level3)) ? Number(lv.level3) : DEFAULT_ALERT_LEVELS.level3,
-                        };
-                        recomputeHistoryRise(stationId);
-                        if (state.currentViewId === stationId) {
-                            renderStation(stationId);
-                            renderChartForStation(stationId);
-                            renderPredictionForStation(stationId);
-                        }
-                        renderHomeIfActive();
-                        ensureConfiguration(stationId);
-                        return;
-                    }
-                    s.webSettingsInitialized = true;
-                    pushDefaultWebSettings(stationId, webSettings);
-                    ensureConfiguration(stationId);
-                });
-            }
-            return;
+    // Chỉ cập nhật mốc nhận mới khi thiết bị thực sự gửi gói tin mới (Seq/LastUpdate/UpdatedAt đổi)
+    const updatedAt = Number(data.UpdatedAt);
+    s.deviceUpdatedAt = Number.isFinite(updatedAt) ? updatedAt : null;
+    const stamp = `${data.Seq ?? ""}|${data.LastUpdate ?? ""}|${data.UpdatedAt ?? ""}`;
+    const isNewDevicePublish = stamp !== s.deviceStamp;
+    s.deviceStamp = stamp;
+    if (isNewDevicePublish) {
+        const reported = Number(data.IntervalSec);
+        if (Number.isFinite(reported) && reported > 0) {
+            s.prevDeviceIntervalSec = s.deviceIntervalSec;
+            s.deviceIntervalSec = reported;
         }
-        s.webSettingsInitialized = true;
+    }
+    if (isNewDevicePublish && (!justConnected || !Number.isFinite(updatedAt))) {
+        s.lastReceivedAt = Date.now();
+    }
 
-        const initialLevel = Number(data.InitialLevel);
-        s.initialLevel = Number.isFinite(initialLevel) ? initialLevel : DEFAULT_INITIAL_LEVEL;
+    const distance = Number(data.WaterLevel);
+    const outOfRange = isOutOfRange(distance);
+    const changed = justConnected || s.distance === null || distance !== s.distance || outOfRange !== s.outOfRange;
 
-        const lv = data.AlertLevels || {};
-        s.alertLevels = {
-            level1: Number.isFinite(Number(lv.level1)) ? Number(lv.level1) : DEFAULT_ALERT_LEVELS.level1,
-            level2: Number.isFinite(Number(lv.level2)) ? Number(lv.level2) : DEFAULT_ALERT_LEVELS.level2,
-            level3: Number.isFinite(Number(lv.level3)) ? Number(lv.level3) : DEFAULT_ALERT_LEVELS.level3,
-        };
+    s.distance = distance;
+    s.outOfRange = outOfRange;
+    // Nếu ESP32 chưa có giờ thực (LastUpdate = "N/A"), suy ra từ UpdatedAt - AgeSec để hiển thị và vẽ biểu đồ
+    const deviceTime = parseVNDateTimeToDate(data.LastUpdate);
+    const derivedTime = deviceTime ? null : measurementTimeFromRecord(null, data.UpdatedAt, data.AgeSec);
+    s.lastUpdateRaw = deviceTime
+        ? data.LastUpdate
+        : derivedTime
+            ? formatCsvTimestamp(derivedTime)
+            : data.LastUpdate || null;
 
-        recomputeHistoryRise(stationId);
-
-        if (state.currentViewId === stationId) {
-            renderStation(stationId);
-            renderChartForStation(stationId);
-            renderPredictionForStation(stationId);
+    if (!outOfRange) {
+        const measuredAt = deviceTime || derivedTime;
+        if (measuredAt && !isPlausibleMeasurementTime(measuredAt)) {
+            console.warn(
+                `[${stationId}] Bỏ qua điểm đo có mốc thời gian ở tương lai so với giờ máy chủ ` +
+                    `(LastUpdate="${s.lastUpdateRaw}") - khả năng cao đồng hồ ESP32 (RTC/NTP) chưa đồng bộ đúng.`
+            );
+        } else if (measuredAt) {
+            addMeasurementPoint(stationId, measuredAt, distance, false);
         }
-        renderHomeIfActive();
-        ensureConfiguration(stationId);
-    });
+    }
 
-    // Nạp lịch sử Measurement gần nhất khi mở trang, sau đó lắng nghe thêm bản ghi mới
-    get(query(measurement, orderByKey(), limitToLast(MAX_MEASUREMENTS + 1)))
+    void changed;
+
+    if (state.currentViewId === stationId) {
+        renderStation(stationId);
+        renderChartForStation(stationId);
+        renderPredictionForStation(stationId);
+    }
+    renderHeaderStatus();
+    renderHomeIfActive();
+    if (justConnected) ensureConfiguration(stationId);
+}
+
+// Nạp lịch sử Measurement gần nhất khi mở trang, sau đó lắng nghe thêm bản ghi mới
+function loadInitialMeasurements(stationId, measurementRef) {
+    const s = state.stations[stationId];
+    if (s.historyLoadInFlight) return;
+    s.historyLoadInFlight = true;
+
+    get(query(measurementRef, orderByKey(), limitToLast(MAX_MEASUREMENTS + 1)))
         .then((snapshot) => {
+            s.initialHistoryLoaded = true;
+            clearHistoryRetry(stationId);
             const data = snapshot.val();
             const keys = data ? Object.keys(data).sort() : [];
-            listenNewMeasurements(stationId, measurement, keys.length ? keys[keys.length - 1] : null);
+            if (keys.length) trackMeasurementKey(s, keys[keys.length - 1]);
+            listenNewMeasurements(stationId, measurementRef, s.lastMeasurementKey);
             if (!data) return;
-            const s = state.stations[stationId];
 
             const records = keys.map((key) => {
                 const rec = data[key] || {};
@@ -2684,8 +2596,282 @@ STATION_IDS.forEach((stationId) => {
             }
             renderHomeIfActive();
         })
-        .catch((error) => console.error(`[${stationId}] Lỗi khi tải lịch sử Measurement:`, error));
+        .catch((error) => {
+            console.error(`[${stationId}] Lỗi khi tải lịch sử Measurement:`, error);
+            // Dù get() lỗi, vẫn gắn listener bản ghi mới để web không bị đứng yên tới khi F5
+            if (!s.measurementListenerActive) {
+                listenNewMeasurements(stationId, measurementRef, s.lastMeasurementKey);
+            }
+            scheduleHistoryRetry(stationId, measurementRef);
+        })
+        .finally(() => {
+            s.historyLoadInFlight = false;
+        });
+}
+
+// Đồng bộ bù các trạm khi kết nối Firebase khôi phục, mạng online lại hoặc người dùng quay lại tab
+function resyncStations(force = false) {
+    const now = Date.now();
+    if (!force && now - lastResyncAt < RESYNC_COOLDOWN_MS) return;
+    lastResyncAt = now;
+
+    STATION_IDS.forEach((stationId) => {
+        const s = state.stations[stationId];
+        const { flood, measurement } = stationRefs(stationId);
+
+        get(flood)
+            .then((snapshot) => applyFloodData(stationId, snapshot.val()))
+            .catch((error) => console.error(`[${stationId}] Lỗi khi đồng bộ lại FloodSystem:`, error));
+
+        if (!s.initialHistoryLoaded) {
+            loadInitialMeasurements(stationId, measurement);
+        } else {
+            const catchupQuery = s.lastMeasurementKey
+                ? query(measurement, orderByKey(), startAfter(s.lastMeasurementKey))
+                : query(measurement, orderByKey(), limitToLast(20));
+            get(catchupQuery)
+                .then((snapshot) => {
+                    const data = snapshot.val();
+                    if (!data) return;
+                    const keys = Object.keys(data).sort();
+                    let added = false;
+                    keys.forEach((key) => {
+                        trackMeasurementKey(s, key);
+                        const rec = data[key] || {};
+                        const t = measurementTimeFromRecord(rec.Timestamp, rec.ServerTs, rec.AgeSec);
+                        const distance = Number(rec.WaterLevel);
+                        if (addMeasurementPoint(stationId, t, distance, false)) added = true;
+                    });
+                    if (added) {
+                        if (state.currentViewId === stationId) {
+                            renderChartForStation(stationId);
+                            renderPredictionForStation(stationId);
+                        }
+                        renderHomeIfActive();
+                    }
+                    if (!s.measurementListenerActive) {
+                        listenNewMeasurements(stationId, measurement, s.lastMeasurementKey);
+                    }
+                })
+                .catch((error) => console.error(`[${stationId}] Lỗi khi đồng bộ bù Measurement:`, error));
+        }
+
+        if (!s.measurementListenerActive) {
+            listenNewMeasurements(stationId, measurement, s.lastMeasurementKey);
+        }
+    });
+}
+
+let hasSeenFirebaseConnect = false;
+onValue(
+    connectedRef,
+    (snapshot) => {
+        const connected = snapshot.val() === true;
+        const reconnected = connected && hasSeenFirebaseConnect && !state.firebaseConnected;
+        state.firebaseConnected = connected;
+        if (connected) hasSeenFirebaseConnect = true;
+        renderHeaderStatus();
+        if (reconnected) resyncStations(true);
+    },
+    (error) => console.error("Lỗi listener .info/connected:", error)
+);
+
+onValue(
+    serverTimeOffsetRef,
+    (snapshot) => {
+        const offset = Number(snapshot.val());
+        serverTimeOffsetMs = Number.isFinite(offset) ? offset : 0;
+        serverTimeOffsetLoaded = true;
+        STATION_IDS.forEach(startupPrune); // việc dọn dẹp lúc mở trang đang chờ giờ máy chủ
+        renderHeaderStatus();
+    },
+    (error) => console.error("Lỗi listener .info/serverTimeOffset:", error)
+);
+
+onValue(
+    distancesRef,
+    (snapshot) => {
+        const data = snapshot.val();
+        if (!data) {
+            // Xác nhận bằng get() trước khi ghi mặc định để tránh ghi đè nhầm khi vừa tải trang
+            if (!state.distancesInitialized) {
+                get(distancesRef)
+                    .then((freshSnapshot) => {
+                        if (state.distancesInitialized) return;
+                        const freshData = freshSnapshot.val();
+                        if (freshData) {
+                            state.distancesInitialized = true;
+                            const d12 = Number(freshData["1-2"]);
+                            const d23 = Number(freshData["2-3"]);
+                            state.distances = {
+                                "1-2": Number.isFinite(d12) ? d12 : DEFAULT_DISTANCES["1-2"],
+                                "2-3": Number.isFinite(d23) ? d23 : DEFAULT_DISTANCES["2-3"],
+                            };
+                            syncDistanceInputs();
+                            renderHomeIfActive();
+                            return;
+                        }
+                        state.distancesInitialized = true;
+                        if (isAdminUser()) {
+                            set(distancesRef, { ...DEFAULT_DISTANCES }).catch((error) =>
+                                console.error("Lỗi khi khởi tạo khoảng cách mặc định giữa các trạm:", error)
+                            );
+                        }
+                    })
+                    .catch((error) => console.error("Lỗi khi đọc khoảng cách giữa các trạm:", error));
+            }
+            return;
+        }
+        state.distancesInitialized = true;
+        const d12 = Number(data["1-2"]);
+        const d23 = Number(data["2-3"]);
+        state.distances = {
+            "1-2": Number.isFinite(d12) ? d12 : DEFAULT_DISTANCES["1-2"],
+            "2-3": Number.isFinite(d23) ? d23 : DEFAULT_DISTANCES["2-3"],
+        };
+        syncDistanceInputs();
+        renderHomeIfActive();
+    },
+    (error) => console.error("Lỗi listener WebSettings/StationDistances:", error)
+);
+
+// Đồng bộ nhật ký tốc độ truyền lũ từ Firebase
+onValue(
+    flowLogRef,
+    (snapshot) => {
+        const data = snapshot.val() || {};
+        Object.keys(FLOW_PAIRS).forEach((pairKey) => {
+            state.flowLog[pairKey] = parseFlowLog(data[pairKey]);
+        });
+        state.flowLogLoaded = true;
+        updateFlowSpeedLog();
+        if (state.currentViewId === "home") renderFlowSpeedPanel();
+    },
+    (error) => console.error("Lỗi listener WebSettings/FlowSpeedPeakLog:", error)
+);
+
+STATION_IDS.forEach((stationId) => {
+    const { flood, measurement, configuration, webSettings } = stationRefs(stationId);
+
+    // Đồng bộ cấu hình trạm từ Firebase về giao diện
+    onValue(
+        configuration,
+        (snapshot) => {
+            const s = state.stations[stationId];
+            const data = snapshot.val() || {};
+            let sec = Number(data.MeasureIntervalSec);
+            if (Number.isFinite(sec) && sec >= MIN_MEASURE_INTERVAL_SEC && sec <= MAX_MEASURE_INTERVAL_SEC) {
+                sec = Math.round(sec);
+            } else {
+                // Hỗ trợ đọc lại khóa cũ MeasureIntervalMin nếu chưa có MeasureIntervalSec
+                const legacyMin = Number(data.MeasureIntervalMin);
+                sec =
+                    data.MeasureIntervalSec === undefined && Number.isInteger(legacyMin) && legacyMin >= 1 &&
+                    legacyMin * 60 <= MAX_MEASURE_INTERVAL_SEC
+                        ? legacyMin * 60
+                        : DEFAULT_MEASURE_INTERVAL_SEC;
+            }
+            // Nới ngưỡng kiểm tra mất kết nối tạm thời khi người dùng vừa đổi chu kỳ đo
+            if (s.configLoaded && sec !== s.measureIntervalSec) {
+                s.prevMeasureIntervalSec = s.measureIntervalSec;
+                const longest = Math.max(s.measureIntervalSec, Number.isFinite(s.deviceIntervalSec) ? s.deviceIntervalSec : 0);
+                s.intervalGraceUntil = Date.now() + longest * 1000 + 60 * 1000;
+            }
+            s.configLoaded = true;
+            s.measureIntervalSec = sec;
+            s.remoteConfig = {
+                intervalSec: Number(data.MeasureIntervalSec),
+                d1: Number(data.ThresholdDist1),
+                d2: Number(data.ThresholdDist2),
+                d3: Number(data.ThresholdDist3),
+            };
+            renderMeasureIntervalControls(stationId);
+            if (state.currentViewId === stationId) renderChartForStation(stationId);
+            renderHomeIfActive();
+            ensureConfiguration(stationId);
+        },
+        (error) => console.error(`[${stationId}] Lỗi listener Configuration:`, error)
+    );
+
+    onValue(
+        flood,
+        (snapshot) => applyFloodData(stationId, snapshot.val()),
+        (error) => console.error(`[${stationId}] Lỗi listener FloodSystem:`, error)
+    );
+
+    onValue(
+        webSettings,
+        (snapshot) => {
+            const data = snapshot.val();
+            const s = state.stations[stationId];
+
+            if (!data) {
+                // Xác nhận bằng get() trước khi ghi mặc định để tránh ghi đè nhầm khi vừa tải trang
+                if (!s.webSettingsInitialized) {
+                    get(webSettings)
+                        .then((freshSnapshot) => {
+                            if (s.webSettingsInitialized) return;
+                            const freshData = freshSnapshot.val();
+                            if (freshData) {
+                                s.webSettingsInitialized = true;
+                                const initialLevel = Number(freshData.InitialLevel);
+                                s.initialLevel = Number.isFinite(initialLevel) ? initialLevel : DEFAULT_INITIAL_LEVEL;
+                                const lv = freshData.AlertLevels || {};
+                                s.alertLevels = {
+                                    level1: Number.isFinite(Number(lv.level1)) ? Number(lv.level1) : DEFAULT_ALERT_LEVELS.level1,
+                                    level2: Number.isFinite(Number(lv.level2)) ? Number(lv.level2) : DEFAULT_ALERT_LEVELS.level2,
+                                    level3: Number.isFinite(Number(lv.level3)) ? Number(lv.level3) : DEFAULT_ALERT_LEVELS.level3,
+                                };
+                                recomputeHistoryRise(stationId);
+                                if (state.currentViewId === stationId) {
+                                    renderStation(stationId);
+                                    renderChartForStation(stationId);
+                                    renderPredictionForStation(stationId);
+                                }
+                                renderHomeIfActive();
+                                ensureConfiguration(stationId);
+                                return;
+                            }
+                            s.webSettingsInitialized = true;
+                            pushDefaultWebSettings(stationId, webSettings);
+                            ensureConfiguration(stationId);
+                        })
+                        .catch((error) => console.error(`[${stationId}] Lỗi khi đọc WebSettings:`, error));
+                }
+                return;
+            }
+            s.webSettingsInitialized = true;
+
+            const initialLevel = Number(data.InitialLevel);
+            s.initialLevel = Number.isFinite(initialLevel) ? initialLevel : DEFAULT_INITIAL_LEVEL;
+
+            const lv = data.AlertLevels || {};
+            s.alertLevels = {
+                level1: Number.isFinite(Number(lv.level1)) ? Number(lv.level1) : DEFAULT_ALERT_LEVELS.level1,
+                level2: Number.isFinite(Number(lv.level2)) ? Number(lv.level2) : DEFAULT_ALERT_LEVELS.level2,
+                level3: Number.isFinite(Number(lv.level3)) ? Number(lv.level3) : DEFAULT_ALERT_LEVELS.level3,
+            };
+
+            recomputeHistoryRise(stationId);
+
+            if (state.currentViewId === stationId) {
+                renderStation(stationId);
+                renderChartForStation(stationId);
+                renderPredictionForStation(stationId);
+            }
+            renderHomeIfActive();
+            ensureConfiguration(stationId);
+        },
+        (error) => console.error(`[${stationId}] Lỗi listener WebSettings:`, error)
+    );
+
+    loadInitialMeasurements(stationId, measurement);
 });
+
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") resyncStations();
+});
+window.addEventListener("online", () => resyncStations(true));
 
 // Kiểm tra định kỳ độ mới của dữ liệu để tự chuyển "Mất kết nối" ngay
 // cả khi không có sự kiện Firebase mới nào xảy ra.
