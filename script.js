@@ -1266,7 +1266,7 @@ function renderChartForStation(stationId) {
     const chart = stationCharts[stationId];
     setChartSeries(chart, 0, points, chartGapMsFor(s.measureIntervalSec));
     applyChartSeries(chart);
-    chart.update();
+    chart.update("none");
 
     els.chartEmptyNote.textContent = isStationConnected(stationId)
         ? "Chưa đủ dữ liệu lịch sử cho khoảng thời gian này."
@@ -1290,7 +1290,7 @@ function renderHomeChart() {
         setChartSeries(homeChart, idx, points, chartGapMsFor(s.measureIntervalSec));
     });
     applyChartSeries(homeChart);
-    homeChart.update();
+    homeChart.update("none");
 
     homeChartEmptyNote.hidden = hasAnyPoint;
 }
@@ -2378,12 +2378,57 @@ setInterval(() => {
 // ------------------------------------------------------------
 const MEASUREMENT_RETRY_BASE_MS = 5000;
 const MEASUREMENT_RETRY_MAX_MS = 60000;
+const MEASUREMENT_LOAD_TIMEOUT_MS = 12000;
+const REALTIME_FALLBACK_LIMIT = 50;
 const RESYNC_COOLDOWN_MS = 5000;
 const measurementUnsubs = {};
 const historyRetryTimers = {};
 const historyRetryDelays = {};
 const measurementRetryTimers = {};
+const realtimeRenderTimers = {};
 let lastResyncAt = 0;
+
+function scheduleRealtimeRender(stationId) {
+    if (realtimeRenderTimers[stationId]) return;
+    realtimeRenderTimers[stationId] = setTimeout(() => {
+        delete realtimeRenderTimers[stationId];
+        if (state.currentViewId === stationId) {
+            renderChartForStation(stationId);
+            renderPredictionForStation(stationId);
+        }
+        renderHomeIfActive();
+    }, 60);
+}
+
+function withTimeout(promise, ms, label) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${label} quá thời gian (${ms} ms)`)), ms);
+        promise.then(
+            (val) => {
+                clearTimeout(timer);
+                resolve(val);
+            },
+            (err) => {
+                clearTimeout(timer);
+                reject(err);
+            }
+        );
+    });
+}
+
+async function fetchMeasurementsRest(stationId) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), MEASUREMENT_LOAD_TIMEOUT_MS);
+    try {
+        const base = firebaseConfig.databaseURL.replace(/\/+$/, "");
+        const url = `${base}/Stations/${encodeURIComponent(stationId)}/Measurement.json?orderBy=%22$key%22&limitToLast=${MAX_MEASUREMENTS + 1}`;
+        const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
+        if (!res.ok) throw new Error(`REST HTTP ${res.status}`);
+        return await res.json();
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
 function trackMeasurementKey(s, key) {
     if (typeof key === "string" && key && (!s.lastMeasurementKey || key > s.lastMeasurementKey)) {
@@ -2403,11 +2448,7 @@ function addMeasurementPoint(stationId, t, distance, shouldRender = true) {
     trimStationHistory(s);
 
     if (shouldRender) {
-        if (state.currentViewId === stationId) {
-            renderChartForStation(stationId);
-            renderPredictionForStation(stationId);
-        }
-        renderHomeIfActive();
+        scheduleRealtimeRender(stationId);
     }
     return true;
 }
@@ -2440,7 +2481,7 @@ function clearHistoryRetry(stationId) {
     delete historyRetryDelays[stationId];
 }
 
-// Lắng nghe các bản ghi Measurement mới được thêm sau khi tải trang (bao gồm dữ liệu gửi bù)
+// Lắng nghe các bản ghi Measurement mới được thêm (hoặc 50 bản ghi gần nhất nếu chưa có lastKey)
 function listenNewMeasurements(stationId, measurementRef, lastKey) {
     if (measurementUnsubs[stationId]) {
         measurementUnsubs[stationId]();
@@ -2450,7 +2491,7 @@ function listenNewMeasurements(stationId, measurementRef, lastKey) {
     s.measurementListenerActive = true;
     const q = lastKey
         ? query(measurementRef, orderByKey(), startAfter(lastKey))
-        : query(measurementRef, orderByKey(), limitToLast(10));
+        : query(measurementRef, orderByKey(), limitToLast(REALTIME_FALLBACK_LIMIT));
     measurementUnsubs[stationId] = onChildAdded(
         q,
         (child) => {
@@ -2549,56 +2590,64 @@ function applyFloodData(stationId, data) {
     if (justConnected) ensureConfiguration(stationId);
 }
 
-// Nạp lịch sử Measurement gần nhất khi mở trang, sau đó lắng nghe thêm bản ghi mới
+function ingestMeasurementSnapshot(stationId, measurementRef, data) {
+    const s = state.stations[stationId];
+    s.initialHistoryLoaded = true;
+    clearHistoryRetry(stationId);
+    const keys = data ? Object.keys(data).sort() : [];
+    if (keys.length) trackMeasurementKey(s, keys[keys.length - 1]);
+    listenNewMeasurements(stationId, measurementRef, s.lastMeasurementKey);
+    if (!data) return;
+
+    const records = keys.map((key) => {
+        const rec = data[key] || {};
+        const t = measurementTimeFromRecord(rec.Timestamp, rec.ServerTs, rec.AgeSec);
+        const distance = Number(rec.WaterLevel);
+        const valid = t !== null && isPlausibleMeasurementTime(t) && Number.isFinite(distance) && distance >= 0;
+        return { key, t, distance, valid };
+    });
+
+    s.startupPruneCapKey = keys.length > MAX_MEASUREMENTS ? keys[0] : null;
+    s.startupPrunePending = true;
+    startupPrune(stationId);
+
+    const cutoff = serverNow() - RETENTION_MS;
+    const points = records
+        .filter((r) => r.valid && r.t.getTime() >= cutoff)
+        .slice(-CLIENT_HISTORY_LIMIT)
+        .map((r) => ({ t: r.t, distance: r.distance, rise: computeRise(r.distance, s.initialLevel) }));
+
+    // Gộp các điểm chưa có trong s.history để tránh trùng với dữ liệu realtime vừa nhận
+    const existingTimes = new Set(s.history.map((p) => p.t.getTime()));
+    const newPoints = points.filter((p) => !existingTimes.has(p.t.getTime()));
+    s.history = newPoints.concat(s.history);
+    s.history.sort((a, b) => a.t.getTime() - b.t.getTime());
+    trimStationHistory(s);
+    if (state.currentViewId === stationId) {
+        if (s.outOfRange) renderStation(stationId);
+        renderChartForStation(stationId);
+        renderPredictionForStation(stationId);
+    }
+    renderHomeIfActive();
+}
+
+// Nạp lịch sử Measurement gần nhất khi mở trang (có timeout + fallback REST để không bao giờ kẹt ở 1 điểm)
 function loadInitialMeasurements(stationId, measurementRef) {
     const s = state.stations[stationId];
     if (s.historyLoadInFlight) return;
     s.historyLoadInFlight = true;
 
-    get(query(measurementRef, orderByKey(), limitToLast(MAX_MEASUREMENTS + 1)))
-        .then((snapshot) => {
-            s.initialHistoryLoaded = true;
-            clearHistoryRetry(stationId);
-            const data = snapshot.val();
-            const keys = data ? Object.keys(data).sort() : [];
-            if (keys.length) trackMeasurementKey(s, keys[keys.length - 1]);
-            listenNewMeasurements(stationId, measurementRef, s.lastMeasurementKey);
-            if (!data) return;
-
-            const records = keys.map((key) => {
-                const rec = data[key] || {};
-                const t = measurementTimeFromRecord(rec.Timestamp, rec.ServerTs, rec.AgeSec);
-                const distance = Number(rec.WaterLevel);
-                const valid = t !== null && isPlausibleMeasurementTime(t) && Number.isFinite(distance) && distance >= 0;
-                return { key, t, distance, valid };
-            });
-
-            s.startupPruneCapKey = keys.length > MAX_MEASUREMENTS ? keys[0] : null;
-            s.startupPrunePending = true;
-            startupPrune(stationId);
-
-            const cutoff = serverNow() - RETENTION_MS;
-            const points = records
-                .filter((r) => r.valid && r.t.getTime() >= cutoff)
-                .slice(-CLIENT_HISTORY_LIMIT)
-                .map((r) => ({ t: r.t, distance: r.distance, rise: computeRise(r.distance, s.initialLevel) }));
-
-            // Gộp các điểm chưa có trong s.history để tránh trùng với dữ liệu realtime vừa nhận
-            const existingTimes = new Set(s.history.map((p) => p.t.getTime()));
-            const newPoints = points.filter((p) => !existingTimes.has(p.t.getTime()));
-            s.history = newPoints.concat(s.history);
-            s.history.sort((a, b) => a.t.getTime() - b.t.getTime());
-            trimStationHistory(s);
-            if (state.currentViewId === stationId) {
-                if (s.outOfRange) renderStation(stationId);
-                renderChartForStation(stationId);
-                renderPredictionForStation(stationId);
-            }
-            renderHomeIfActive();
+    const sdkQuery = query(measurementRef, orderByKey(), limitToLast(MAX_MEASUREMENTS + 1));
+    withTimeout(get(sdkQuery), MEASUREMENT_LOAD_TIMEOUT_MS, `[${stationId}] get() Measurement`)
+        .then((snapshot) => ingestMeasurementSnapshot(stationId, measurementRef, snapshot.val()))
+        .catch((sdkError) => {
+            console.warn(`[${stationId}] SDK get() Measurement lỗi/chậm, thử tải lại qua REST:`, sdkError);
+            return fetchMeasurementsRest(stationId).then((data) =>
+                ingestMeasurementSnapshot(stationId, measurementRef, data)
+            );
         })
         .catch((error) => {
             console.error(`[${stationId}] Lỗi khi tải lịch sử Measurement:`, error);
-            // Dù get() lỗi, vẫn gắn listener bản ghi mới để web không bị đứng yên tới khi F5
             if (!s.measurementListenerActive) {
                 listenNewMeasurements(stationId, measurementRef, s.lastMeasurementKey);
             }
@@ -2624,6 +2673,9 @@ function resyncStations(force = false) {
             .catch((error) => console.error(`[${stationId}] Lỗi khi đồng bộ lại FloodSystem:`, error));
 
         if (!s.initialHistoryLoaded) {
+            if (!s.measurementListenerActive) {
+                listenNewMeasurements(stationId, measurement, s.lastMeasurementKey);
+            }
             loadInitialMeasurements(stationId, measurement);
         } else {
             const catchupQuery = s.lastMeasurementKey
@@ -2865,6 +2917,8 @@ STATION_IDS.forEach((stationId) => {
         (error) => console.error(`[${stationId}] Lỗi listener WebSettings:`, error)
     );
 
+    // Gắn listener ngay để thấy tối đa 50 điểm gần nhất + điểm mới realtime kể cả khi get() chậm/treo
+    listenNewMeasurements(stationId, measurement, null);
     loadInitialMeasurements(stationId, measurement);
 });
 
